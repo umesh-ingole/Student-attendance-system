@@ -38,7 +38,7 @@ from data_models import (
 # ============================================================================
 
 st.set_page_config(
-    page_title="Student Attendance System",
+    page_title="AI Smart Attendance System",
     page_icon="📚",
     layout="wide",
     initial_sidebar_state="expanded"
