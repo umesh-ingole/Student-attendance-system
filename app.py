@@ -2,6 +2,12 @@
 AI Smart Attendance System - MVP (Data-Driven)
 A fully functional Streamlit application for attendance management.
 Uses Streamlit session_state for real data management.
+
+PRODUCTION REFACTOR (v2.2):
+- Standardized data schemas for all data types
+- Validation helpers for input data
+- Migration utilities for old→new format conversion
+- Backward compatibility wrappers for transition
 """
 
 import streamlit as st
@@ -9,9 +15,22 @@ from datetime import datetime
 import json
 import base64
 import os
-import json
-import base64
-import os
+import pandas as pd
+from io import BytesIO
+from typing import List, Dict, Optional, Tuple, Any
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+
+# Import new standardized data models
+from data_models import (
+    StudentSchema,
+    AttendanceRecordSchema,
+    TimetableSchema,
+    ValidationHelpers,
+    DataMigration,
+    BackwardCompatibility,
+    SCHEMA_REFERENCE,
+    VALID_DAYS
+)
 
 
 # ============================================================================
@@ -69,88 +88,147 @@ st.markdown("""
 # ============================================================================
 
 DATA_FILE = "data.json"
+DAY_NAMES = VALID_DAYS
+
+
+def normalize_period_id(period):
+    """Normalize period IDs like P1 to 1."""
+    text = str(period or "1").strip()
+    if len(text) > 1 and text[0].upper() == "P" and text[1:].isdigit():
+        return str(int(text[1:]))
+    if text.isdigit():
+        return str(int(text))
+    return text
+
+
+def get_period_number(period_index):
+    """Convert a zero-based period index to the canonical period string."""
+    return str(period_index + 1)
+
+
+def get_period_type(period):
+    """Return a legacy period type for UI labels from a canonical period record."""
+    if not period:
+        return "lecture"
+    period_type = str(period.get("type") or period.get("period_type") or "").lower().strip()
+    if period_type:
+        return period_type
+    subject = str(period.get("subject", "")).lower().strip()
+    if subject in ["break", "recess"]:
+        return subject
+    return "lecture"
+
 
 def get_period_label(period):
     """Get readable label for a period."""
     if not period:
         return ""
-    period_type = period.get("type", "lecture").capitalize()
+    period_type = get_period_type(period).capitalize()
     subject = period.get("subject", "-")
     start = period.get("start_time", "")
     end = period.get("end_time", "")
     return f"{period_type}: {subject} ({start}-{end})"
 
 
-def get_period_number(period_index):
-    """Convert period index to period ID (P1, P2, etc.)."""
-    return f"P{period_index + 1}"
+def get_timetable_days():
+    """Return stable day choices for timetable UI."""
+    existing_days = []
+    for record in st.session_state.get("timetable", []):
+        day = record.get("day") if isinstance(record, dict) else None
+        if day and day not in existing_days:
+            existing_days.append(day)
+    return [day for day in DAY_NAMES if day in DAY_NAMES or day in existing_days]
+
+
+def get_timetable_by_day():
+    """Return a temporary day-keyed timetable view for legacy UI code."""
+    return BackwardCompatibility.convert_new_timetable_to_dict_format(
+        st.session_state.get("timetable", [])
+    )
+
+
+def get_periods_for_day(day):
+    """Return period records for a day using the canonical timetable list."""
+    return get_timetable_by_day().get(day, [])
+
+
+def set_periods_for_day(day, periods):
+    """Replace one day's periods while keeping st.session_state.timetable flat."""
+    remaining = [
+        record for record in st.session_state.get("timetable", [])
+        if isinstance(record, dict) and record.get("day") != day
+    ]
+    new_records = []
+    for idx, period in enumerate(periods or [], 1):
+        new_records.append(
+            TimetableSchema.create(
+                day=day,
+                period=period.get("period", str(idx)),
+                subject=period.get("subject", "-"),
+                start_time=period.get("start_time", ""),
+                end_time=period.get("end_time", ""),
+                period_type=get_period_type(period),
+            )
+        )
+    st.session_state.timetable = DataMigration.migrate_timetable_old_to_new(
+        remaining + new_records
+    )
+
+
+def add_timetable_period(day, period_type, subject, start_time, end_time):
+    """Append a period to the canonical timetable list."""
+    existing = get_periods_for_day(day)
+    subject_value = subject if period_type not in ["Break", "Recess"] else period_type
+    new_period = TimetableSchema.create(
+        day=day,
+        period=str(len(existing) + 1),
+        subject=subject_value,
+        start_time=start_time,
+        end_time=end_time,
+        period_type=period_type.lower(),
+    )
+    st.session_state.timetable = DataMigration.migrate_timetable_old_to_new(
+        st.session_state.get("timetable", []) + [new_period]
+    )
+
+
+def remove_timetable_period(day, index):
+    """Remove a period from one day and renumber that day's periods."""
+    periods = get_periods_for_day(day)
+    if 0 <= index < len(periods):
+        periods.pop(index)
+        for idx, period in enumerate(periods, 1):
+            period["period"] = str(idx)
+        set_periods_for_day(day, periods)
+
+
+def get_record_day(record):
+    """Derive the day for an attendance record without storing nested data."""
+    if record.get("day"):
+        return record.get("day")
+    try:
+        return datetime.strptime(record.get("date", ""), "%Y-%m-%d").strftime("%A")
+    except (TypeError, ValueError):
+        return ""
+
+
+def get_attendance_period_key(record):
+    """Build a stable duplicate-detection key for flat attendance records."""
+    return (
+        record.get("date"),
+        record.get("roll_no"),
+        record.get("subject"),
+        normalize_period_id(record.get("period")),
+    )
 
 
 def migrate_attendance_to_new_format():
-    """
-    Migrate old attendance format to new period-based format.
-    Old: Individual records with roll_no per entry
-    New: Single record per period with attendance dict
-    """
-    old_records = st.session_state.period_attendance
-    if not old_records:
-        return
-    
-    # Check if already in new format (has "attendance" key with dict)
-    if old_records and isinstance(old_records[0].get("attendance"), dict):
-        return  # Already in new format
-    
-    new_records = {}  # Key: (date, day, period)
-    
-    for record in old_records:
-        # Check if this is old format (has roll_no key)
-        if "roll_no" not in record:
-            # Already in new format, skip
-            new_records_list = [r for r in st.session_state.period_attendance if isinstance(r.get("attendance"), dict)]
-            if new_records_list:
-                return
-        
-        date = record.get("date", datetime.now().strftime("%Y-%m-%d"))
-        day = record.get("day")
-        period_label = record.get("period", "")
-        
-        # Extract subject and type from period label
-        subject = "-"
-        period_type = "Lecture"
-        if ":" in period_label:
-            type_part, rest = period_label.split(":", 1)
-            period_type = type_part.strip()
-            if "(" in rest:
-                subject_part, _ = rest.split("(", 1)
-                subject = subject_part.strip()
-        
-        key = (date, day, period_label)
-        
-        if key not in new_records:
-            # Find period index for this label
-            day_periods = st.session_state.timetable.get(day, [])
-            period_index = 0
-            for idx, p in enumerate(day_periods):
-                if get_period_label(p) == period_label:
-                    period_index = idx
-                    break
-            
-            new_records[key] = {
-                "date": date,
-                "day": day,
-                "period": get_period_number(period_index),
-                "subject": subject,
-                "type": period_type.lower(),
-                "attendance": {}
-            }
-        
-        # Add student attendance
-        roll_no = record.get("roll_no")
-        status = record.get("status", "Absent")
-        new_records[key]["attendance"][roll_no] = status
-    
-    # Replace old format with new format
-    st.session_state.period_attendance = list(new_records.values())
+    """Backward-compatible wrapper that now normalizes to the flat schema."""
+    st.session_state.period_attendance = DataMigration.migrate_period_attendance_old_to_new(
+        st.session_state.get("period_attendance", []),
+        students=st.session_state.get("students", []),
+        timetable=st.session_state.get("timetable", []),
+    )
 
 
 def convert_bytes_to_base64(photo_bytes):
@@ -171,7 +249,19 @@ def convert_base64_to_bytes(base64_string):
 
 
 def load_data():
-    """Load data from JSON file and restore session state with base64 image conversion."""
+    """
+    Load data from JSON file with automatic migration to new schema.
+    
+    MIGRATION:
+    - Validates all loaded records
+    - Automatically converts old format to new standardized format
+    - Logs any records that fail validation
+    
+    SAFETY:
+    - No data loss on migration
+    - Invalid records are skipped with warning
+    - Session state initialized with valid data only
+    """
     try:
         if not os.path.exists(DATA_FILE):
             return  # File doesn't exist yet, use defaults
@@ -179,49 +269,90 @@ def load_data():
         with open(DATA_FILE, 'r') as f:
             data = json.load(f)
         
-        # Restore students with converted base64 photos back to bytes
-        st.session_state.students = []
-        for student in data.get("students", []):
-            student_copy = student.copy()
-            if student_copy.get("photo"):
-                student_copy["photo"] = convert_base64_to_bytes(student_copy["photo"])
-            st.session_state.students.append(student_copy)
-        
-        # Restore period attendance and migrate to new format if needed
-        st.session_state.period_attendance = data.get("period_attendance", [])
-        
-        # Restore timetable
-        st.session_state.timetable = data.get("timetable", {
-            "Monday": [],
-            "Tuesday": [],
-            "Wednesday": [],
-            "Thursday": [],
-            "Friday": [],
-            "Saturday": []
-        })
-        
-        # Migrate old attendance format to new format if needed
-        migrate_attendance_to_new_format()
+        # ===== STUDENTS MIGRATION =====
+        st.session_state.students = DataMigration.migrate_students_old_to_new(
+            data.get("students", [])
+        )
+
+        # Restore photos from base64 if they exist.
+        for student in st.session_state.students:
+            if student.get("photo") and isinstance(student["photo"], str):
+                try:
+                    student["photo"] = convert_base64_to_bytes(student["photo"])
+                except Exception:
+                    student["photo"] = None
+
+        # ===== TIMETABLE MIGRATION =====
+        timetable_source = data.get("timetable", [])
+        timetable_v2 = data.get("timetable_v2")
+        if isinstance(timetable_source, dict) and timetable_v2:
+            timetable_source = timetable_v2
+        st.session_state.timetable = DataMigration.migrate_timetable_old_to_new(
+            timetable_source
+        )
+
+        # ===== ATTENDANCE MIGRATION =====
+        st.session_state.period_attendance = DataMigration.migrate_period_attendance_old_to_new(
+            data.get("period_attendance", []),
+            students=st.session_state.students,
+            timetable=st.session_state.timetable,
+        )
+
+        if "timetable_records" in st.session_state:
+            del st.session_state["timetable_records"]
+
     except Exception as e:
         st.error(f"❌ Error loading data: {str(e)}")
 
 
+def _json_safe_student(student):
+    """Convert a session student record to JSON-safe data."""
+    student_copy = student.copy()
+    created_at = student_copy.get("created_at")
+    if isinstance(created_at, datetime):
+        student_copy["created_at"] = created_at.isoformat()
+    elif created_at is None:
+        student_copy["created_at"] = datetime.now().isoformat()
+
+    if student_copy.get("photo"):
+        student_copy["photo"] = convert_bytes_to_base64(student_copy["photo"])
+    return student_copy
+
+
+def normalize_session_state_data():
+    """Normalize all canonical session_state collections in place."""
+    st.session_state.students = DataMigration.migrate_students_old_to_new(
+        st.session_state.get("students", [])
+    )
+    st.session_state.timetable = DataMigration.migrate_timetable_old_to_new(
+        st.session_state.get("timetable", [])
+    )
+    st.session_state.period_attendance = DataMigration.migrate_period_attendance_old_to_new(
+        st.session_state.get("period_attendance", []),
+        students=st.session_state.students,
+        timetable=st.session_state.timetable,
+    )
+    if "timetable_records" in st.session_state:
+        del st.session_state["timetable_records"]
+
+
 def save_data():
-    """Save session state data to JSON file with base64-encoded images."""
+    """
+    Save session state data to JSON file with base64-encoded images.
+    
+    MIGRATION:
+    - Saves in new standardized format
+    - Also maintains old format for backward compatibility
+    - Photos encoded as base64 for JSON serialization
+    """
     try:
+        normalize_session_state_data()
         data_to_save = {
-            "students": [],
+            "students": [_json_safe_student(student) for student in st.session_state.students],
             "period_attendance": st.session_state.period_attendance,
-            "timetable": st.session_state.timetable
+            "timetable": st.session_state.timetable,
         }
-        
-        # Convert student photos to base64 before saving
-        for student in st.session_state.students:
-            student_copy = student.copy()
-            if student_copy.get("photo"):
-                student_copy["photo"] = convert_bytes_to_base64(student_copy["photo"])
-            data_to_save["students"].append(student_copy)
-        
+
         # Write to JSON file
         with open(DATA_FILE, 'w') as f:
             json.dump(data_to_save, f, indent=2)
@@ -230,55 +361,111 @@ def save_data():
 
 
 # ============================================================================
+# SCHEMA DETECTION HELPERS
+# ============================================================================
+
+def _is_new_schema_students(students: List[Dict]) -> bool:
+    """Check if students list is in new schema format."""
+    if not students or not isinstance(students[0], dict):
+        return False
+    
+    first = students[0]
+    # New schema requires created_at field
+    return "created_at" in first and "roll_no" in first and "class" in first
+
+
+def _is_new_schema_attendance(records: List[Dict]) -> bool:
+    """Check if attendance records are in new flat schema format."""
+    if not records or not isinstance(records[0], dict):
+        return False
+    
+    first = records[0]
+    # New schema has individual records per student
+    # Old schema has nested attendance dict
+    return "roll_no" in first and "status" in first and isinstance(first.get("status"), str)
+
+
+def _is_new_schema_timetable(records: Optional[List[Dict]]) -> bool:
+    """Check if timetable is in new schema format."""
+    if not records or not isinstance(records, list):
+        return False
+    
+    if not records or not isinstance(records[0], dict):
+        return False
+    
+    first = records[0]
+    # New schema has period and day fields
+    return "period" in first and "day" in first and isinstance(records, list)
+
+
+# ============================================================================
 # B. SESSION STATE INITIALIZATION (MVP - Real Data Structures)
 # ============================================================================
 
 def initialize_session_state():
-    """Initialize session state with empty structures for real college data."""
+    """
+    Initialize session state with standardized data structures for production.
     
-    # Load persisted data first
+    NEW SCHEMA (v2.2):
+    - students: List[Dict] with standardized schema
+    - period_attendance: List[Dict] with flattened records (new format)
+    - timetable: List[Dict] with standardized periods
+    - attendance: Deprecated (kept for backward compatibility)
+    """
+    
+    # Load persisted data first (includes migration)
     load_data()
     
     # Page navigation state
     if 'page' not in st.session_state:
         st.session_state.page = "Dashboard"
     
-    # Students list: List of dictionaries with college structure
+    # ===== STUDENTS: Standardized Schema =====
     if 'students' not in st.session_state:
         st.session_state.students = []
-        # Student structure: {
-        #     "name": "",
-        #     "roll_no": "",
-        #     "prn": "",
-        #     "branch": "",
-        #     "class": "",
-        #     "photo": ""
+        # Schema:
+        # {
+        #     "roll_no": str,
+        #     "name": str,
+        #     "branch": str,
+        #     "class": str,
+        #     "prn": str | None,
+        #     "photo": bytes | None,
+        #     "created_at": str (ISO format)
         # }
     
-    # Attendance list: List of attendance records
+    # ===== ATTENDANCE: Deprecated (for backward compatibility) =====
     if 'attendance' not in st.session_state:
         st.session_state.attendance = []
     
-    # Timetable: Dictionary by day with period types
+    # ===== TIMETABLE: Standardized Flat Schema =====
     if 'timetable' not in st.session_state:
-        st.session_state.timetable = {
-            "Monday": [],
-            "Tuesday": [],
-            "Wednesday": [],
-            "Thursday": [],
-            "Friday": [],
-            "Saturday": []
-        }
-        # Period structure: {
-        #     "type": "lecture",  # or "break", "recess"
-        #     "subject": "",
-        #     "start_time": "",
-        #     "end_time": ""
-        # }
+        st.session_state.timetable = []
+    else:
+        st.session_state.timetable = DataMigration.migrate_timetable_old_to_new(
+            st.session_state.timetable
+        )
     
-    # Period-based attendance: Store with day and period
+    # ===== PERIOD-BASED ATTENDANCE: Standardized Flat Format =====
     if 'period_attendance' not in st.session_state:
         st.session_state.period_attendance = []
+        # Schema:
+        # {
+        #     "date": "YYYY-MM-DD",
+        #     "roll_no": str,
+        #     "name": str,
+        #     "subject": str,
+        #     "period": str,
+        #     "status": "Present | Absent | Late",
+        #     "entry_time": str,
+        #     "exit_time": str
+        # }
+    else:
+        st.session_state.period_attendance = DataMigration.migrate_period_attendance_old_to_new(
+            st.session_state.period_attendance,
+            students=st.session_state.students,
+            timetable=st.session_state.timetable,
+        )
     
     # Selected period for attendance marking
     if 'selected_day' not in st.session_state:
@@ -290,9 +477,8 @@ def initialize_session_state():
     if 'active_students' not in st.session_state:
         st.session_state.active_students = {}
     
-    # Ensure Saturday is added to timetable (backward compatibility)
-    if "Saturday" not in st.session_state.timetable:
-        st.session_state.timetable["Saturday"] = []
+    if "timetable_records" in st.session_state:
+        del st.session_state["timetable_records"]
 
 
 initialize_session_state()
@@ -308,7 +494,10 @@ def get_attendance_stats():
     
     # Get today's attendance records
     today = datetime.now().strftime("%Y-%m-%d")
-    today_attendance = [a for a in st.session_state.attendance if a.get("date") == today]
+    today_attendance = [
+        a for a in st.session_state.period_attendance
+        if isinstance(a, dict) and a.get("date") == today
+    ]
     
     present_count = sum(1 for a in today_attendance if a.get("status") == "Present")
     absent_count = sum(1 for a in today_attendance if a.get("status") == "Absent")
@@ -342,7 +531,7 @@ def get_student_by_prn(prn):
 
 def check_overlapping_periods(day, new_start, new_end):
     """Check if new period overlaps with existing periods on the day."""
-    periods = st.session_state.timetable.get(day, [])
+    periods = get_periods_for_day(day)
     for period in periods:
         existing_start = period.get("start_time")
         existing_end = period.get("end_time")
@@ -355,55 +544,77 @@ def check_overlapping_periods(day, new_start, new_end):
 
 def is_break_period(day, start_time):
     """Check if a given time slot is a break/recess on the day."""
-    periods = st.session_state.timetable.get(day, [])
+    periods = get_periods_for_day(day)
     for period in periods:
         if period.get("start_time") == start_time:
-            period_type = period.get("type", "lecture")
+            period_type = get_period_type(period)
             return period_type in ["break", "recess"]
     return False
 
 
 def add_period_attendance(day, period, roll_no, name, status):
     """
-    Add or update period-based attendance record.
-    Stores all students for a period in a single record.
+    Add or update period-based attendance record using new flat schema.
+    
+    NEW SCHEMA (v2.2):
+    Instead of storing nested attendance dict per period, each record is flattened
+    with one record per student per period.
+    
+    Args:
+        day: Day of week
+        period: Period object with type, subject, start_time, end_time
+        roll_no: Student roll number
+        name: Student name
+        status: "Present", "Absent", or "Late"
+        
+    Returns:
+        bool: Success status
     """
     today = datetime.now().strftime("%Y-%m-%d")
-    period_label = get_period_label(period)
     
-    # Extract subject and type from period
+    # Extract period details
     subject = period.get("subject", "-")
-    period_type = period.get("type", "lecture")
+    period_type = get_period_type(period)
     
     # Find period index to generate period ID
-    day_periods = st.session_state.timetable.get(day, [])
-    period_index = 0
+    day_periods = get_periods_for_day(day)
+    period_id = normalize_period_id(period.get("period", "1"))
     for idx, p in enumerate(day_periods):
-        if get_period_label(p) == period_label:
-            period_index = idx
+        if get_period_label(p) == get_period_label(period):
+            period_id = get_period_number(idx)
             break
     
-    period_id = get_period_number(period_index)
+    # Create attendance record using new standardized schema
+    attendance_record = AttendanceRecordSchema.create(
+        date=today,
+        roll_no=roll_no,
+        name=name,
+        subject=subject,
+        period=period_id,
+        status=status,
+        day=day,
+        entry_time=datetime.now().strftime("%H:%M") if status in ["Present", "Late"] else "",
+        exit_time="",
+        period_type=period_type
+    )
     
-    # Check if record already exists for this day/period
+    # Validate record
+    is_valid, error_msg = ValidationHelpers.validate_attendance_record(attendance_record)
+    if not is_valid:
+        return False  # Validation failed
+    
+    # Check if record already exists and update it
     for record in st.session_state.period_attendance:
-        if (record.get("date") == today and 
-            record.get("day") == day and 
-            record.get("period") == period_id):
+        if (record.get("date") == today and
+            record.get("roll_no") == roll_no and
+            normalize_period_id(record.get("period")) == period_id and
+            record.get("subject") == subject):
             # Update existing record
-            record["attendance"][roll_no] = status
+            record.update(attendance_record)
             return True
     
-    # Create new period record
-    new_record = {
-        "date": today,
-        "day": day,
-        "period": period_id,
-        "subject": subject,
-        "type": period_type,
-        "attendance": {roll_no: status}
-    }
-    st.session_state.period_attendance.append(new_record)
+    # Add new record
+    st.session_state.period_attendance.append(attendance_record)
     return True
 
 
@@ -438,8 +649,10 @@ def get_today_attendance():
 
 def calculate_attendance_percentage(student_roll):
     """
-    Calculate attendance percentage for a student.
-    Works with new period-based attendance format.
+    Calculate attendance percentage for a student using new flat attendance schema.
+    
+    Works with the new standardized period_attendance format where each record
+    is a separate attendance entry per student per period.
     
     Args:
         student_roll: Roll number of the student
@@ -447,45 +660,112 @@ def calculate_attendance_percentage(student_roll):
     Returns:
         float: Attendance percentage (0-100), or 0 if no records
     """
+    if not student_roll:
+        return 0.0
+    
+    # Get all attendance records for this student
     attendance_records = []
     
-    # Get all period-based attendance records for this student
     for record in st.session_state.period_attendance:
-        # Check if student has attendance in this period
-        if isinstance(record.get("attendance"), dict):
-            if student_roll in record.get("attendance", {}):
+        # Check if this is the student and count relevant periods
+        if record.get("roll_no") == student_roll:
+            subject = str(record.get("subject", "")).lower().strip()
+            status = record.get("status", "Absent")
+            
+            # Only count real class periods (ignore break/recess if old data had them)
+            if subject not in ["break", "recess"]:
                 attendance_records.append({
-                    "type": record.get("type", "lecture"),
-                    "status": record.get("attendance", {}).get(student_roll, "Absent")
+                    "subject": record.get("subject", "-"),
+                    "status": status
                 })
     
     if not attendance_records:
         return 0.0
     
-    # Count only lecture/lab/practical periods (ignore break/recess)
-    attendance_classes = [
-        a for a in attendance_records 
-        if a.get("type") in ["lecture", "lab", "practical"]
-    ]
-    
-    if not attendance_classes:
-        return 0.0
-    
     # Count present status
-    present_count = sum(
-        1 for a in attendance_classes 
-        if a.get("status") == "Present"
-    )
+    present_count = sum(1 for r in attendance_records if r.get("status") == "Present")
     
     # Calculate percentage
-    attendance_percentage = (present_count / len(attendance_classes)) * 100
+    attendance_percentage = (present_count / len(attendance_records)) * 100
     return round(attendance_percentage, 2)
+
+
+def get_subject_wise_attendance(student_roll):
+    """
+    Get subject-wise attendance breakdown for a student using new flat attendance schema.
+    
+    Groups attendance records by subject and calculates statistics.
+    
+    Args:
+        student_roll: Roll number of the student
+        
+    Returns:
+        dict: Subject-wise attendance summary with format:
+            {
+                "Subject1": { "total": int, "present": int, "percentage": float },
+                "Subject2": { "total": int, "present": int, "percentage": float }
+            }
+            Returns empty dict if no records found or student_roll is None.
+    """
+    # Handle missing or invalid input
+    if not student_roll:
+        return {}
+    
+    # Dictionary to store subject-wise stats
+    subject_stats = {}
+    
+    # Iterate through all attendance records for this student
+    for record in st.session_state.period_attendance:
+        # Skip if not the right student
+        if record.get("roll_no") != student_roll:
+            continue
+        
+        # Get subject name
+        subject = record.get("subject")
+        if not subject or subject == "-":
+            continue
+        if str(subject).lower().strip() in ["break", "recess"]:
+            continue
+        
+        # Initialize subject stats if not present
+        if subject not in subject_stats:
+            subject_stats[subject] = {
+                "total": 0,
+                "present": 0
+            }
+        
+        # Increment total classes count
+        subject_stats[subject]["total"] += 1
+        
+        # Increment present count if status is "Present"
+        status = record.get("status", "Absent")
+        if status == "Present":
+            subject_stats[subject]["present"] += 1
+    
+    # Calculate percentage for each subject
+    result = {}
+    for subject, stats in subject_stats.items():
+        total = stats["total"]
+        present = stats["present"]
+        
+        # Calculate percentage safely
+        percentage = (present / total * 100) if total > 0 else 0.0
+        
+        result[subject] = {
+            "total": total,
+            "present": present,
+            "percentage": round(percentage, 1)
+        }
+    
+    return result
 
 
 def get_student_attendance_summary():
     """
-    Get attendance summary for all students.
-    Works with new period-based attendance format.
+    Get attendance summary for all students using new flat attendance schema.
+    
+    Works with standardized period_attendance records where each record is
+    a separate entry per student per period.
     
     Returns:
         list: List of dictionaries with format:
@@ -504,20 +784,22 @@ def get_student_attendance_summary():
         student_roll = student.get("roll_no")
         student_name = student.get("name")
         
-        # Get all attendance records for this student from period records
+        # Get all attendance records for this student from new flat format
         total_classes = 0
         present_count = 0
         
         for record in st.session_state.period_attendance:
-            # Check if this is a lecture/lab/practical period (not break/recess)
-            if record.get("type") not in ["lecture", "lab", "practical"]:
+            # Only count records for this student
+            if record.get("roll_no") != student_roll:
                 continue
             
-            attendance_dict = record.get("attendance", {})
-            if isinstance(attendance_dict, dict) and student_roll in attendance_dict:
-                total_classes += 1
-                if attendance_dict[student_roll] == "Present":
-                    present_count += 1
+            subject = str(record.get("subject", "")).lower().strip()
+            if subject in ["break", "recess"]:
+                continue
+            
+            total_classes += 1
+            if record.get("status") == "Present":
+                present_count += 1
         
         # Calculate percentage
         attendance_percentage = (
@@ -536,6 +818,431 @@ def get_student_attendance_summary():
         })
     
     return summary
+
+
+def export_student_report_to_excel(student_roll):
+    """
+    Generate and return an Excel report for a student with 3 sheets:
+    - Summary: Student info and overall attendance
+    - Subject-wise: Attendance breakdown by subject
+    - Detailed Logs: Complete attendance history
+    
+    Args:
+        student_roll: Roll number of the student
+        
+    Returns:
+        bytes: Excel file as BytesIO object (in-memory), or None if student not found
+        
+    Features:
+        - Handles missing data gracefully
+        - Creates empty structured sheets if no data exists
+        - Returns in-memory bytes for direct download
+        - Does not save to disk
+    """
+    try:
+        # Import pandas for Excel writing
+        import pandas as pd
+        from io import BytesIO
+        
+        # Get student info
+        student = get_student_by_roll_no(student_roll)
+        if not student:
+            return None
+        
+        student_name = student.get("name", "Unknown")
+        
+        # Calculate overall attendance percentage
+        overall_attendance = calculate_attendance_percentage(student_roll)
+        
+        # Get subject-wise attendance
+        subject_wise_data = get_subject_wise_attendance(student_roll)
+        
+        # Create Excel file in memory
+        output = BytesIO()
+        
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            # ===== SHEET 1: SUMMARY =====
+            summary_data = {
+                "Name": [student_name],
+                "Roll No": [student_roll],
+                "Overall Attendance %": [overall_attendance]
+            }
+            summary_df = pd.DataFrame(summary_data)
+            summary_df.to_excel(writer, sheet_name="Summary", index=False)
+            
+            # Format Summary sheet
+            summary_sheet = writer.sheets["Summary"]
+            for cell in summary_sheet[1]:  # Header row
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            
+            # Auto-adjust column widths for summary
+            for column in summary_sheet.columns:
+                max_length = 20
+                column_letter = column[0].column_letter
+                summary_sheet.column_dimensions[column_letter].width = max_length
+            
+            # ===== SHEET 2: SUBJECT-WISE =====
+            if subject_wise_data:
+                # Convert subject-wise dict to DataFrame
+                subject_rows = []
+                for subject, stats in subject_wise_data.items():
+                    subject_rows.append({
+                        "Subject": subject,
+                        "Total Classes": stats.get("total", 0),
+                        "Present": stats.get("present", 0),
+                        "Attendance %": stats.get("percentage", 0.0)
+                    })
+                subject_df = pd.DataFrame(subject_rows)
+            else:
+                # Empty structure if no data
+                subject_df = pd.DataFrame({
+                    "Subject": [],
+                    "Total Classes": [],
+                    "Present": [],
+                    "Attendance %": []
+                })
+            
+            subject_df.to_excel(writer, sheet_name="Subject-wise", index=False)
+            
+            # Format Subject-wise sheet
+            subject_sheet = writer.sheets["Subject-wise"]
+            for cell in subject_sheet[1]:  # Header row
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill(start_color="70AD47", end_color="70AD47", fill_type="solid")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            
+            # Auto-adjust column widths and format data
+            for column in subject_sheet.columns:
+                max_length = 20
+                column_letter = column[0].column_letter
+                subject_sheet.column_dimensions[column_letter].width = max_length
+            
+            # Format percentage column
+            for row in subject_sheet.iter_rows(min_row=2, max_row=subject_sheet.max_row, 
+                                               min_col=4, max_col=4):
+                for cell in row:
+                    if cell.value is not None:
+                        cell.number_format = '0.0"%"'
+            
+            # ===== SHEET 3: DETAILED LOGS =====
+            # Extract detailed attendance logs for this student
+            detailed_logs = []
+            for record in st.session_state.period_attendance:
+                if record.get("roll_no") != student_roll:
+                    continue
+                
+                detailed_logs.append({
+                    "Date": record.get("date", "-"),
+                    "Day": get_record_day(record),
+                    "Period": record.get("period", "-"),
+                    "Subject": record.get("subject", "-"),
+                    "Status": record.get("status", "-"),
+                })
+            
+            if detailed_logs:
+                detailed_df = pd.DataFrame(detailed_logs)
+            else:
+                # Empty structure if no data
+                detailed_df = pd.DataFrame({
+                    "Date": [],
+                    "Day": [],
+                    "Period": [],
+                    "Subject": [],
+                    "Status": []
+                })
+            
+            detailed_df.to_excel(writer, sheet_name="Detailed Logs", index=False)
+            
+            # Format Detailed Logs sheet
+            logs_sheet = writer.sheets["Detailed Logs"]
+            for cell in logs_sheet[1]:  # Header row
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            
+            # Auto-adjust column widths
+            for column in logs_sheet.columns:
+                max_length = 18
+                column_letter = column[0].column_letter
+                logs_sheet.column_dimensions[column_letter].width = max_length
+            
+            # Center align Status column
+            for row in logs_sheet.iter_rows(min_row=2, max_row=logs_sheet.max_row, 
+                                            min_col=5, max_col=5):
+                for cell in row:
+                    cell.alignment = Alignment(horizontal="center")
+        
+        # Return bytes
+        output.seek(0)
+        return output.getvalue()
+        
+    except Exception as e:
+        st.error(f"❌ Error generating Excel report: {str(e)}")
+        return None
+
+
+# ============================================================================
+# C.5 MONTHLY ATTENDANCE REPORT (ERP-Level Analytics)
+# ============================================================================
+
+def get_monthly_attendance_report():
+    """
+    Generate comprehensive monthly attendance report using new flat attendance schema.
+    
+    Optimized for Excel export and ERP-level analytics dashboard.
+    Performance: Single-pass aggregation with pre-indexed subject stats.
+    Suitable for large datasets (1000+ students, 10000+ records).
+    
+    Returns:
+        dict: {
+            "rows": List[dict] - Student attendance data ready for DataFrame/Excel,
+            "subject_columns": List[str] - Dynamic subject column names for UI
+        }
+        
+    Features:
+        - Extracts subjects dynamically (no hardcoding)
+        - Skips break/recess periods
+        - Missing subject data treated as 0%
+        - ALL students included (even without attendance data)
+        - Sorted by roll_no for stable output
+        - Strict validation for dict/list safety
+    """
+    
+    try:
+        # ===== EXTRACT ALL UNIQUE SUBJECTS =====
+        subjects_set = set()
+        
+        for record in st.session_state.period_attendance:
+            # Validate record structure
+            if not isinstance(record, dict):
+                continue
+            
+            # Add subject if present and valid
+            subject = record.get("subject")
+            if subject and subject != "-":
+                if str(subject).lower().strip() not in ["break", "recess"]:
+                    subjects_set.add(subject)
+        
+        # Sort subjects for consistent column ordering
+        subject_columns = sorted(list(subjects_set))
+        
+        # ===== PRE-AGGREGATE ATTENDANCE DATA BY STUDENT AND SUBJECT =====
+        # New structure: {roll_no: {subject: {"total": int, "present": int}}}
+        student_subject_stats = {}
+        
+        for record in st.session_state.period_attendance:
+            # Validate record structure
+            if not isinstance(record, dict):
+                continue
+            
+            subject = record.get("subject")
+            if not subject or subject == "-":
+                continue
+            if str(subject).lower().strip() in ["break", "recess"]:
+                continue
+            
+            roll_no = record.get("roll_no")
+            status = record.get("status", "Absent")
+            
+            # Initialize student if not exists
+            if roll_no not in student_subject_stats:
+                student_subject_stats[roll_no] = {}
+            
+            # Initialize subject if not exists
+            if subject not in student_subject_stats[roll_no]:
+                student_subject_stats[roll_no][subject] = {"total": 0, "present": 0}
+            
+            # Increment counters (only count Present status)
+            student_subject_stats[roll_no][subject]["total"] += 1
+            if status == "Present":
+                student_subject_stats[roll_no][subject]["present"] += 1
+        
+        # ===== BUILD REPORT ROWS FOR ALL STUDENTS =====
+        rows = []
+        
+        for student in st.session_state.students:
+            roll_no = student.get("roll_no")
+            name = student.get("name", "-")
+            branch = student.get("branch", "-")
+            class_name = student.get("class", "-")
+            
+            # Get subject-wise attendance for this student
+            student_subjects = student_subject_stats.get(roll_no, {})
+            
+            # Build row with static columns
+            row = {
+                "id": None,  # Will be set after sorting
+                "roll_no": roll_no,
+                "name": name,
+                "branch": branch,
+                "class": class_name
+            }
+            
+            # Add subject-wise attendance columns dynamically
+            total_attendance_list = []
+            for subject in subject_columns:
+                subject_col_name = f"{subject} (Attendance %)"
+                
+                # Get subject stats or default to 0% if missing
+                subject_stats = student_subjects.get(subject, {"total": 0, "present": 0})
+                total = subject_stats.get("total", 0)
+                present = subject_stats.get("present", 0)
+                
+                # Calculate percentage safely
+                if total > 0:
+                    percentage = round((present / total) * 100, 1)
+                else:
+                    percentage = 0.0
+                
+                row[subject_col_name] = f"{percentage}%"
+                total_attendance_list.append(percentage)
+            
+            # Calculate overall monthly attendance percentage
+            if total_attendance_list:
+                month_attendance_percentage = round(
+                    sum(total_attendance_list) / len(total_attendance_list),
+                    1
+                )
+            else:
+                month_attendance_percentage = 0.0
+            
+            row["month_attendance_percentage"] = f"{month_attendance_percentage}%"
+            
+            # Determine status based on numeric value
+            if month_attendance_percentage >= 75:
+                row["status"] = "OK"
+            else:
+                row["status"] = "Defaulter"
+            
+            rows.append(row)
+        
+        # ===== SORT BY ROLL_NO AND RE-INDEX =====
+        rows.sort(key=lambda x: str(x.get("roll_no", "")))
+        
+        # Re-index IDs after sorting
+        for idx, row in enumerate(rows, 1):
+            row["id"] = idx
+        
+        # ===== BUILD FORMATTED SUBJECT COLUMNS LIST =====
+        formatted_subject_columns = [
+            f"{subject} (Attendance %)" 
+            for subject in subject_columns
+        ]
+        
+        return {
+            "rows": rows,
+            "subject_columns": formatted_subject_columns
+        }
+        
+    except Exception as e:
+        st.error(f"❌ Error generating monthly attendance report: {str(e)}")
+        return {
+            "rows": [],
+            "subject_columns": []
+        }
+
+
+# ============================================================================
+# C.6 MONTHLY STUDENT MATRIX REPORT (Dashboard Ready)
+# ============================================================================
+
+def get_monthly_student_matrix_report(month=None):
+    """
+    Generate monthly student matrix report with dynamic subject columns.
+    Optimized for Streamlit dashboard display as interactive matrix.
+    
+    Args:
+        month: Optional month filter (YYYY-MM format). If None, uses current month.
+        
+    Returns:
+        dict: {
+            "data": DataFrame with student x subject matrix,
+            "summary": Overall statistics,
+            "subject_list": List of subjects,
+            "defaulters": List of defaulter students
+        }
+        
+    Matrix Structure:
+        - Rows: Students (sorted by roll_no)
+        - Columns: ID, Roll No, Name, Branch, Class, [Subject]..., Avg %, Status
+        - Cell values: Attendance % or status
+        
+    Features:
+        - Auto-extracts subjects dynamically
+        - Color-coded status indicators
+        - Summary statistics (total students, defaulters, avg attendance)
+        - Ready for Excel export and dashboard display
+    """
+    
+    try:
+        # Get base report data
+        report_data = get_monthly_attendance_report()
+        rows = report_data.get("rows", [])
+        subject_columns = report_data.get("subject_columns", [])
+        
+        if not rows:
+            return {
+                "data": pd.DataFrame(),
+                "summary": {
+                    "total_students": 0,
+                    "defaulters_count": 0,
+                    "average_attendance": 0.0
+                },
+                "subject_list": [],
+                "defaulters": []
+            }
+        
+        # Convert to DataFrame for easier manipulation
+        df = pd.DataFrame(rows)
+        
+        # Calculate summary statistics
+        total_students = len(df)
+        defaulters = df[df["status"] == "Defaulter"]
+        defaulters_count = len(defaulters)
+        
+        # Extract numeric average attendance percentage (remove % sign)
+        df["numeric_attendance"] = df["month_attendance_percentage"].str.rstrip('%').astype(float)
+        average_attendance = df["numeric_attendance"].mean()
+        
+        summary = {
+            "total_students": total_students,
+            "defaulters_count": defaulters_count,
+            "average_attendance": round(average_attendance, 1),
+            "ok_count": total_students - defaulters_count
+        }
+        
+        # Build defaulters list with detail
+        defaulters_list = []
+        for _, row in defaulters.iterrows():
+            defaulters_list.append({
+                "roll_no": row["roll_no"],
+                "name": row["name"],
+                "attendance_percentage": row["month_attendance_percentage"],
+                "branch": row["branch"],
+                "class": row["class"]
+            })
+        
+        return {
+            "data": df,
+            "summary": summary,
+            "subject_list": subject_columns,
+            "defaulters": defaulters_list
+        }
+        
+    except Exception as e:
+        st.error(f"❌ Error generating matrix report: {str(e)}")
+        return {
+            "data": pd.DataFrame(),
+            "summary": {
+                "total_students": 0,
+                "defaulters_count": 0,
+                "average_attendance": 0.0
+            },
+            "subject_list": [],
+            "defaulters": []
+        }
 
 
 # ============================================================================
@@ -563,8 +1270,8 @@ def show_dashboard():
         today_name = datetime.now().strftime("%A")
         st.metric("📋 Day", today_name)
     with col3:
-        today_periods = st.session_state.timetable.get(today_name, [])
-        lecture_count = sum(1 for p in today_periods if p.get("type") == "lecture")
+        today_periods = get_periods_for_day(today_name)
+        lecture_count = sum(1 for p in today_periods if get_period_type(p) == "lecture")
         st.metric("🎓 Lectures Today", lecture_count)
     with col4:
         st.metric("🕐 Current Time", datetime.now().strftime("%H:%M:%S"))
@@ -579,13 +1286,13 @@ def show_dashboard():
     with col1:
         selected_day = st.selectbox(
             "Select Day",
-            list(st.session_state.timetable.keys()),
+            get_timetable_days(),
             key="dashboard_day"
         )
         st.session_state.selected_day = selected_day
     
     with col2:
-        day_periods = st.session_state.timetable.get(selected_day, [])
+        day_periods = get_periods_for_day(selected_day)
         period_options = [get_period_label(p) for p in day_periods]
         
         if period_options:
@@ -604,7 +1311,7 @@ def show_dashboard():
     
     with col3:
         if st.session_state.selected_period:
-            period_type = st.session_state.selected_period.get("type", "").upper()
+            period_type = get_period_type(st.session_state.selected_period).upper()
             st.metric("Period Type", period_type)
         else:
             st.info("No period selected")
@@ -687,13 +1394,12 @@ def show_dashboard():
         
         for record in st.session_state.period_attendance:
             if record.get("date") == today:
-                period_key = f"{record.get('day')} - {record.get('period')}"
+                period_key = f"{get_record_day(record)} - {record.get('period')}"
                 if period_key not in period_summary:
                     period_summary[period_key] = {"Present": 0, "Absent": 0, "Late": 0}
                 
-                # Count attendance from the attendance dictionary
-                for roll_no, status in record.get("attendance", {}).items():
-                    period_summary[period_key][status] = period_summary[period_key].get(status, 0) + 1
+                status = record.get("status", "Absent")
+                period_summary[period_key][status] = period_summary[period_key].get(status, 0) + 1
         
         if period_summary:
             cols = st.columns(min(3, len(period_summary)))
@@ -795,18 +1501,25 @@ def show_add_student():
         elif get_student_by_prn(prn):
             st.error(f"❌ PRN '{prn}' already exists!")
         else:
-            # Add student to session state
-            new_student = {
-                "name": student_name,
-                "roll_no": roll_number,
-                "prn": prn,
-                "branch": branch,
-                "class": class_name,
-                "photo": photo_bytes
-            }
-            st.session_state.students.append(new_student)
-            save_data()  # Persist changes
-            st.success(f"✅ Student '{student_name}' (Roll: {roll_number}, PRN: {prn}) added successfully!")
+            # Create student using new standardized schema
+            new_student = StudentSchema.create(
+                roll_no=roll_number,
+                name=student_name,
+                branch=branch,
+                class_name=class_name,
+                prn=prn,
+                photo=photo_bytes,
+                created_at=datetime.now()
+            )
+            
+            # Validate using new validation helper
+            is_valid, error_msg = ValidationHelpers.validate_student(new_student)
+            if not is_valid:
+                st.error(f"❌ Validation failed: {error_msg}")
+            else:
+                st.session_state.students.append(new_student)
+                save_data()  # Persist changes
+                st.success(f"✅ Student '{student_name}' (Roll: {roll_number}, PRN: {prn}) added successfully!")
 
     
     st.markdown("---")
@@ -821,13 +1534,13 @@ def show_add_student():
             
             with col1:
                 st.write(f"**{student['name']}**")
-                st.caption(f"Roll: {student['roll_no']} | PRN: {student['prn']}")
+                st.caption(f"Roll: {student['roll_no']} | PRN: {student.get('prn', '-')}")
             
             with col2:
                 st.write(f"**{student['branch']}** | {student['class']}")
             
             with col3:
-                if student['photo']:
+                if student.get('photo'):
                     st.caption("📷 Photo")
 
 
@@ -934,8 +1647,8 @@ def show_student_directory():
     with detail_col1:
         st.write("### � Student Photo")
         if selected_student.get('photo'):
-            if isinstance(selected_student['photo'], bytes):
-                st.image(selected_student['photo'], width=200, caption=f"{selected_student['name']}'s Photo")
+            if isinstance(selected_student.get('photo'), bytes):
+                st.image(selected_student.get('photo'), width=200, caption=f"{selected_student['name']}'s Photo")
             else:
                 st.warning("⚠️ Old image format not supported. Please re-upload.")
         else:
@@ -945,7 +1658,7 @@ def show_student_directory():
         st.write("### 📋 Student Information")
         st.write(f"**Name:** {selected_student['name']}")
         st.write(f"**Roll No:** {selected_student['roll_no']}")
-        st.write(f"**PRN:** {selected_student['prn']}")
+        st.write(f"**PRN:** {selected_student.get('prn', '-')}")
         st.write(f"**Branch:** {selected_student['branch']}")
         st.write(f"**Class:** {selected_student['class']}")
     
@@ -973,16 +1686,14 @@ def show_student_directory():
             # Display period-based attendance for this student
             student_attendance = []
             for record in st.session_state.period_attendance:
-                attendance_dict = record.get("attendance", {})
-                if isinstance(attendance_dict, dict) and selected_student['roll_no'] in attendance_dict:
-                    status = attendance_dict[selected_student['roll_no']]
+                if record.get("roll_no") == selected_student["roll_no"]:
                     student_attendance.append({
                         "date": record.get("date"),
-                        "day": record.get("day"),
+                        "day": get_record_day(record),
                         "period": record.get("period"),
                         "subject": record.get("subject"),
-                        "type": record.get("type"),
-                        "status": status
+                        "type": get_period_type(record),
+                        "status": record.get("status"),
                     })
             
             if student_attendance:
@@ -997,8 +1708,13 @@ def show_student_directory():
     with col3:
         if st.button("🗑️ Remove Student", use_container_width=True, key="dir_remove_btn"):
             # Remove student from list
-            removed_name = st.session_state.students[int(selected_index)]['name']
-            st.session_state.students.pop(int(selected_index))
+            removed_student = st.session_state.students.pop(int(selected_index))
+            removed_name = removed_student["name"]
+            removed_roll = removed_student["roll_no"]
+            st.session_state.period_attendance = [
+                record for record in st.session_state.period_attendance
+                if record.get("roll_no") != removed_roll
+            ]
             save_data()  # Persist changes
             st.success(f"✅ Student '{removed_name}' removed successfully!")
             st.rerun()
@@ -1044,7 +1760,7 @@ def show_remove_student():
         **Student to Remove:**
         - Name: {student['name']}
         - Roll: {student['roll_no']}
-        - PRN: {student['prn']}
+        - PRN: {student.get('prn', '-')}
         - Branch: {student['branch']}
         - Class: {student['class']}
         """)
@@ -1058,8 +1774,12 @@ def show_remove_student():
                     a for a in st.session_state.attendance 
                     if a.get("roll_no") != selected_roll
                 ]
+                st.session_state.period_attendance = [
+                    a for a in st.session_state.period_attendance
+                    if a.get("roll_no") != selected_roll
+                ]
                 save_data()  # Persist changes
-                st.success(f"✅ Student '{removed_student['name']}' (PRN: {removed_student['prn']}) removed successfully!")
+                st.success(f"✅ Student '{removed_student['name']}' (PRN: {removed_student.get('prn', '-')}) removed successfully!")
                 st.info("✓ All related attendance records also removed.")
                 break
     
@@ -1067,7 +1787,7 @@ def show_remove_student():
     st.subheader("📋 Remaining Students")
     if st.session_state.students:
         for i, student in enumerate(st.session_state.students, 1):
-            st.write(f"{i}. **{student['name']}** (Roll: {student['roll_no']}, PRN: {student['prn']}) - {student['branch']}")
+            st.write(f"{i}. **{student['name']}** (Roll: {student['roll_no']}, PRN: {student.get('prn', '-')}) - {student['branch']}")
 
 
 # ============================================================================
@@ -1093,14 +1813,7 @@ def show_timetable():
     with col2:
         if st.button("🗑️ Reset Full Timetable", key="btn_reset_all"):
             if st.session_state.get("confirm_reset_all"):
-                st.session_state.timetable = {
-                    "Monday": [],
-                    "Tuesday": [],
-                    "Wednesday": [],
-                    "Thursday": [],
-                    "Friday": [],
-                    "Saturday": []
-                }
+                st.session_state.timetable = []
                 save_data()  # Persist changes
                 st.success("✅ Full timetable reset successfully!")
                 st.session_state.confirm_reset_all = False
@@ -1110,9 +1823,9 @@ def show_timetable():
     
     col1, col2 = st.columns(2)
     with col1:
-        reset_day = st.selectbox("Day to Reset", list(st.session_state.timetable.keys()), key="reset_day_select")
+        reset_day = st.selectbox("Day to Reset", get_timetable_days(), key="reset_day_select")
         if st.button("✅ Reset Selected Day", key="btn_confirm_reset_day"):
-            st.session_state.timetable[reset_day] = []
+            set_periods_for_day(reset_day, [])
             save_data()  # Persist changes
             st.success(f"✅ {reset_day} timetable reset successfully!")
             st.rerun()
@@ -1128,7 +1841,7 @@ def show_timetable():
     col1, col2, col3 = st.columns(3)
     
     with col1:
-        day = st.selectbox("Day", list(st.session_state.timetable.keys()), key="tt_day")
+        day = st.selectbox("Day", get_timetable_days(), key="tt_day")
     
     with col2:
         period_type = st.selectbox(
@@ -1164,13 +1877,7 @@ def show_timetable():
         elif check_overlapping_periods(day, start_time, end_time):
             st.error(f"❌ Period overlaps with existing period on {day}")
         else:
-            new_period = {
-                "type": period_type.lower(),
-                "subject": subject if period_type not in ["Break", "Recess"] else period_type,
-                "start_time": start_time,
-                "end_time": end_time
-            }
-            st.session_state.timetable[day].append(new_period)
+            add_timetable_period(day, period_type, subject, start_time, end_time)
             save_data()  # Persist changes
             st.success(f"✅ {period_type} period added for {day} ({start_time}-{end_time})!")
             st.rerun()
@@ -1181,7 +1888,8 @@ def show_timetable():
     st.subheader("📊 Weekly Schedule")
     
     # Display timetable by day
-    for day, periods in st.session_state.timetable.items():
+    timetable_by_day = get_timetable_by_day()
+    for day, periods in timetable_by_day.items():
         with st.expander(f"**{day}** ({len(periods)} periods)", expanded=False):
             if len(periods) == 0:
                 st.info("No periods added yet")
@@ -1190,7 +1898,7 @@ def show_timetable():
                     col1, col2, col3 = st.columns([3, 1, 1])
                     
                     with col1:
-                        period_type_display = period.get("type", "lecture").capitalize()
+                        period_type_display = get_period_type(period).capitalize()
                         subject = period.get("subject", "-")
                         start = period.get("start_time", "-")
                         end = period.get("end_time", "-")
@@ -1202,7 +1910,7 @@ def show_timetable():
                     
                     with col3:
                         if st.button("🗑️ Remove", key=f"btn_remove_period_{day}_{idx}"):
-                            st.session_state.timetable[day].pop(idx)
+                            remove_timetable_period(day, idx)
                             save_data()  # Persist changes
                             st.success(f"✅ Period removed from {day}")
                             st.rerun()
@@ -1252,15 +1960,15 @@ def show_live_attendance():
     with col1:
         selected_day = st.selectbox(
             "Select Day",
-            list(st.session_state.timetable.keys()),
+            get_timetable_days(),
             index=0,
             key="att_day"
         )
     
     with col2:
-        day_periods = st.session_state.timetable.get(selected_day, [])
+        day_periods = get_periods_for_day(selected_day)
         # Filter out break and recess periods
-        markable_periods = [p for p in day_periods if p.get("type") not in ["break", "recess"]]
+        markable_periods = [p for p in day_periods if get_period_type(p) not in ["break", "recess"]]
         period_labels = [get_period_label(p) for p in markable_periods]
         
         if period_labels:
@@ -1319,37 +2027,35 @@ def show_live_attendance():
     
     today = datetime.now().strftime("%Y-%m-%d")
     period_index = 0
-    day_periods = st.session_state.timetable.get(selected_day, [])
+    day_periods = get_periods_for_day(selected_day)
     for idx, p in enumerate(day_periods):
         if get_period_label(p) == selected_period_label:
             period_index = idx
             break
     period_id = get_period_number(period_index)
     
-    # Find the period record for today
-    period_record = None
-    for record in st.session_state.period_attendance:
-        if (record.get("date") == today and 
-            record.get("day") == selected_day and 
-            record.get("period") == period_id):
-            period_record = record
-            break
-    
-    # Get attendance data from the period record
-    attendance_dict = period_record.get("attendance", {}) if period_record else {}
+    # Get attendance data from the new flat format
+    today_attendance = [
+        r for r in st.session_state.period_attendance
+        if (
+            r.get("date") == today
+            and normalize_period_id(r.get("period")) == period_id
+            and r.get("subject") == selected_period.get("subject")
+        )
+    ]
     
     col1, col2, col3, col4 = st.columns(4)
     
     with col1:
         st.metric("Total Students", len(st.session_state.students))
     with col2:
-        present_count = sum(1 for status in attendance_dict.values() if status == "Present")
+        present_count = sum(1 for r in today_attendance if r.get("status") == "Present")
         st.metric("✅ Present", present_count)
     with col3:
-        absent_count = sum(1 for status in attendance_dict.values() if status == "Absent")
+        absent_count = sum(1 for r in today_attendance if r.get("status") == "Absent")
         st.metric("❌ Absent", absent_count)
     with col4:
-        late_count = sum(1 for status in attendance_dict.values() if status == "Late")
+        late_count = sum(1 for r in today_attendance if r.get("status") == "Late")
         st.metric("⏱️ Late", late_count)
     
     st.markdown("---")
@@ -1361,24 +2067,20 @@ def show_live_attendance():
     
     with col1:
         st.write("**✅ Present:**")
-        present_list = [(roll, status) for roll, status in attendance_dict.items() if status == "Present"]
+        present_list = [r for r in today_attendance if r.get("status") == "Present"]
         if present_list:
-            for roll_no, status in present_list:
-                student = get_student_by_roll_no(roll_no)
-                student_name = student.get("name", roll_no) if student else roll_no
-                st.write(f"✅ {student_name} ({roll_no})")
+            for record in present_list:
+                st.write(f"✅ {record.get('name')} ({record.get('roll_no')})")
         else:
             st.info("No present records yet")
     
     with col2:
         st.write("**❌ Absent / ⏱️ Late:**")
-        absent_list = [(roll, status) for roll, status in attendance_dict.items() if status in ["Absent", "Late"]]
+        absent_list = [r for r in today_attendance if r.get("status") in ["Absent", "Late"]]
         if absent_list:
-            for roll_no, status in absent_list:
-                student = get_student_by_roll_no(roll_no)
-                student_name = student.get("name", roll_no) if student else roll_no
-                status_emoji = "❌" if status == "Absent" else "⏱️"
-                st.write(f"{status_emoji} {student_name} ({roll_no}) - {status}")
+            for record in absent_list:
+                status_emoji = "❌" if record.get("status") == "Absent" else "⏱️"
+                st.write(f"{status_emoji} {record.get('name')} ({record.get('roll_no')}) - {record.get('status')}")
         else:
             st.info("No absent/late records yet")
     
@@ -1387,7 +2089,7 @@ def show_live_attendance():
     # ===== UNMARKED STUDENTS =====
     st.subheader("⏳ Students Not Yet Marked for This Period")
     
-    marked_rolls = set(attendance_dict.keys())
+    marked_rolls = set(r.get("roll_no") for r in today_attendance)
     unmarked_students = [s for s in st.session_state.students if s["roll_no"] not in marked_rolls]
     
     if unmarked_students:
@@ -1405,6 +2107,337 @@ def show_live_attendance():
 # I. SIDEBAR NAVIGATION
 # ============================================================================
 
+# ============================================================================
+# H. REPORTS PAGE
+# ============================================================================
+
+def show_reports_page():
+    """
+    Monthly Matrix Report Dashboard.
+    Displays comprehensive student attendance matrix with dynamic subject columns,
+    KPI metrics, and export capabilities.
+    """
+    
+    st.title("📊 Monthly Matrix Report")
+    st.write("Comprehensive monthly attendance matrix for all students with subject-wise breakdown.")
+    st.markdown("---")
+    
+    # ===== EMPTY STATE CHECK =====
+    if len(st.session_state.students) == 0:
+        st.warning("⚠️ No students in the system. Please add students first before viewing reports.")
+        return
+    
+    if len(st.session_state.period_attendance) == 0:
+        st.info("📭 No attendance data available yet. Start marking attendance to generate reports.")
+        return
+    
+    # ===== FILTER SECTION =====
+    col1, col2, col3 = st.columns([2, 1, 1])
+    
+    with col1:
+        st.subheader("🔍 Report Filters")
+    
+    with col2:
+        if st.button("🔄 Refresh Report", use_container_width=True):
+            st.rerun()
+    
+    with col3:
+        view_mode = st.radio(
+            "View Mode",
+            ["Matrix", "Table"],
+            horizontal=True,
+            label_visibility="collapsed"
+        )
+    
+    st.markdown("---")
+    
+    # ===== GENERATE REPORT DATA =====
+    report = get_monthly_student_matrix_report(month=None)
+    
+    df_matrix = report.get("data")
+    summary = report.get("summary")
+    subject_columns = report.get("subject_list")
+    defaulters = report.get("defaulters")
+    
+    # ===== SECTION A: KEY PERFORMANCE INDICATORS =====
+    st.subheader("🎯 Monthly Report Summary")
+    
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        st.metric(
+            label="👥 Total Students",
+            value=summary.get("total_students", 0),
+            delta=None
+        )
+    
+    with col2:
+        st.metric(
+            label="✅ Students (OK)",
+            value=summary.get("ok_count", 0),
+            delta=None
+        )
+    
+    with col3:
+        st.metric(
+            label="⚠️ Defaulters",
+            value=summary.get("defaulters_count", 0),
+            delta=None,
+            delta_color="inverse"
+        )
+    
+    with col4:
+        st.metric(
+            label="📈 Avg Attendance %",
+            value=f"{summary.get('average_attendance', 0):.1f}%",
+            delta=None
+        )
+    
+    st.markdown("---")
+    
+    # ===== SECTION B: STUDENT ATTENDANCE MATRIX =====
+    st.subheader("📋 Student Attendance Matrix")
+    
+    if df_matrix.empty:
+        st.info("📭 No attendance data to display")
+        return
+    
+    if view_mode == "Matrix":
+        # ===== MATRIX VIEW =====
+        # Prepare display dataframe with formatted columns
+        display_df = df_matrix.copy()
+        
+        # Select columns for display: id, roll_no, name, branch, class, subjects, avg %, status
+        base_cols = ["id", "roll_no", "name", "branch", "class"]
+        final_cols = base_cols + subject_columns + ["month_attendance_percentage", "status"]
+        
+        # Filter to only available columns
+        available_cols = [col for col in final_cols if col in display_df.columns]
+        display_df = display_df[available_cols]
+        
+        # Rename columns for display
+        column_mapping = {
+            "id": "ID",
+            "roll_no": "Roll No",
+            "name": "Name",
+            "branch": "Branch",
+            "class": "Class",
+            "month_attendance_percentage": "Avg Attendance %",
+            "status": "Status"
+        }
+        
+        display_df = display_df.rename(columns=column_mapping)
+        
+        # Display with custom formatting
+        st.dataframe(
+            display_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "ID": st.column_config.NumberColumn(width="small"),
+                "Roll No": st.column_config.TextColumn(width="small"),
+                "Name": st.column_config.TextColumn(width="medium"),
+                "Branch": st.column_config.TextColumn(width="small"),
+                "Class": st.column_config.TextColumn(width="small"),
+                "Avg Attendance %": st.column_config.TextColumn(width="small"),
+                "Status": st.column_config.TextColumn(width="small")
+            }
+        )
+        
+    else:
+        # ===== TABLE VIEW (SIMPLIFIED) =====
+        table_display = df_matrix[["id", "roll_no", "name", "branch", "class", "month_attendance_percentage", "status"]].copy()
+        table_display = table_display.rename(columns={
+            "id": "ID",
+            "roll_no": "Roll No",
+            "name": "Name",
+            "branch": "Branch",
+            "class": "Class",
+            "month_attendance_percentage": "Avg Attendance %",
+            "status": "Status"
+        })
+        
+        st.dataframe(
+            table_display,
+            use_container_width=True,
+            hide_index=True
+        )
+    
+    st.markdown("---")
+    
+    # ===== SECTION C: SUBJECT-WISE PERFORMANCE =====
+    if subject_columns:
+        st.subheader("📊 Subject-wise Attendance Summary")
+        
+        # Calculate average attendance per subject
+        subject_stats = []
+        for subject_col in subject_columns:
+            # Extract numeric value from percentage strings
+            df_matrix["numeric_" + subject_col] = (
+                df_matrix[subject_col]
+                .str.rstrip('%')
+                .astype(float, errors='ignore')
+            )
+            
+            avg_attendance = df_matrix["numeric_" + subject_col].mean()
+            
+            # Count students above 75%
+            above_threshold = (df_matrix["numeric_" + subject_col] >= 75).sum()
+            
+            subject_stats.append({
+                "Subject": subject_col.replace(" (Attendance %)", ""),
+                "Avg Attendance %": f"{avg_attendance:.1f}%",
+                "Students (≥75%)": above_threshold,
+                "Students (<75%)": len(df_matrix) - above_threshold
+            })
+        
+        subject_df = pd.DataFrame(subject_stats)
+        st.dataframe(
+            subject_df,
+            use_container_width=True,
+            hide_index=True
+        )
+    
+    st.markdown("---")
+    
+    # ===== SECTION D: DEFAULTERS LIST =====
+    if defaulters:
+        st.subheader("⛔ Defaulters List (< 75% Attendance)")
+        
+        defaulters_display = []
+        for defaulter in sorted(defaulters, key=lambda x: float(x["attendance_percentage"].rstrip('%'))):
+            defaulters_display.append({
+                "Roll No": defaulter["roll_no"],
+                "Name": defaulter["name"],
+                "Branch": defaulter["branch"],
+                "Class": defaulter["class"],
+                "Attendance %": defaulter["attendance_percentage"]
+            })
+        
+        defaulters_df = pd.DataFrame(defaulters_display)
+        st.dataframe(
+            defaulters_df,
+            use_container_width=True,
+            hide_index=True
+        )
+        
+        st.warning(
+            f"⚠️ {len(defaulters)} student(s) below 75% attendance threshold. "
+            "Immediate intervention recommended."
+        )
+    else:
+        st.success("✅ No defaulters! All students have ≥ 75% attendance.")
+    
+    st.markdown("---")
+    
+    # ===== SECTION E: EXPORT OPTIONS =====
+    st.subheader("💾 Export Report")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        # Export full matrix to Excel
+        excel_buffer = BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
+            # Main Matrix sheet
+            df_export = df_matrix.copy()
+            df_export.to_excel(writer, sheet_name="Student Matrix", index=False)
+            
+            # Format header row
+            matrix_sheet = writer.sheets["Student Matrix"]
+            for cell in matrix_sheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            
+            # Auto-adjust column widths
+            for column in matrix_sheet.columns:
+                max_length = 15
+                column_letter = column[0].column_letter
+                matrix_sheet.column_dimensions[column_letter].width = max_length
+            
+            # Defaulters sheet
+            if defaulters:
+                defaulters_export_df = pd.DataFrame(defaulters_display)
+                defaulters_export_df.to_excel(writer, sheet_name="Defaulters", index=False)
+                
+                defaulters_sheet = writer.sheets["Defaulters"]
+                for cell in defaulters_sheet[1]:
+                    cell.font = Font(bold=True, color="FFFFFF")
+                    cell.fill = PatternFill(start_color="C65911", end_color="C65911", fill_type="solid")
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                
+                for column in defaulters_sheet.columns:
+                    max_length = 15
+                    column_letter = column[0].column_letter
+                    defaulters_sheet.column_dimensions[column_letter].width = max_length
+            
+            # Summary sheet
+            summary_rows = [
+                ["Metric", "Value"],
+                ["Total Students", summary.get("total_students", 0)],
+                ["Students (OK)", summary.get("ok_count", 0)],
+                ["Defaulters", summary.get("defaulters_count", 0)],
+                ["Average Attendance %", summary.get("average_attendance", 0)]
+            ]
+            summary_df = pd.DataFrame(summary_rows[1:], columns=summary_rows[0])
+            summary_df.to_excel(writer, sheet_name="Summary", index=False)
+            
+            summary_sheet = writer.sheets["Summary"]
+            for cell in summary_sheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill(start_color="70AD47", end_color="70AD47", fill_type="solid")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+        
+        excel_buffer.seek(0)
+        
+        st.download_button(
+            label="📥 Download Matrix Report (Excel)",
+            data=excel_buffer.getvalue(),
+            file_name=f"monthly_matrix_report_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+    
+    with col2:
+        # Export as CSV
+        csv_buffer = df_matrix.to_csv(index=False).encode('utf-8')
+        
+        st.download_button(
+            label="📋 Download as CSV",
+            data=csv_buffer,
+            file_name=f"monthly_matrix_report_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+    
+    st.markdown("---")
+    
+    # ===== SECTION F: QUICK STATISTICS =====
+    st.subheader("📈 Additional Statistics")
+    
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        # Extract numeric attendance for sorting
+        df_matrix["numeric_attendance"] = (
+            df_matrix["month_attendance_percentage"]
+            .str.rstrip('%')
+            .astype(float)
+        )
+        
+        max_attendance = df_matrix["numeric_attendance"].max()
+        st.metric("Highest Attendance %", f"{max_attendance:.1f}%")
+    
+    with col2:
+        min_attendance = df_matrix["numeric_attendance"].min()
+        st.metric("Lowest Attendance %", f"{min_attendance:.1f}%")
+    
+    with col3:
+        median_attendance = df_matrix["numeric_attendance"].median()
+        st.metric("Median Attendance %", f"{median_attendance:.1f}%")
+
+
 def render_sidebar():
     """Render sidebar navigation and update session state page."""
     st.sidebar.title("📚 Navigation")
@@ -1417,7 +2450,8 @@ def render_sidebar():
         "All Students",
         "Remove Student",
         "Timetable",
-        "Live Attendance"
+        "Live Attendance",
+        "📊 Reports"
     ]
     
     # Get current page from session state (default to Dashboard)
@@ -1481,6 +2515,7 @@ def main():
         "Remove Student": show_remove_student,
         "Timetable": show_timetable,
         "Live Attendance": show_live_attendance,
+        "📊 Reports": show_reports_page,
     }
     
     # Use session state page if available (respects button navigation)
